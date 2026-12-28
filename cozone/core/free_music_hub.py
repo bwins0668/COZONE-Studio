@@ -12,6 +12,7 @@ Shared backend contract for the COZONE v0.86.0 free-music streaming UI and QA su
 """
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import suppress
@@ -37,6 +38,7 @@ import zlib
 import requests
 from requests.adapters import HTTPAdapter
 
+from . import durable
 from . import music_playlists
 from . import settings as _settings
 from .aggregation_http import fetch_document
@@ -50,7 +52,7 @@ from .music_lossless_router import (
     MIN_FULL_TRACK_BYTES,
     clear_extra_lossless_resolvers as _clear_global_extra_resolvers,
     invoke_resolver_callable,
-    is_netdisk_probe_resolver,
+    is_netdisk_probe_resolver,  # noqa: F401
     is_rejected_trial_stream,
     is_stream_lossless,
     is_trial_or_invalid_stream_url as _router_is_trial_or_invalid_url,
@@ -62,7 +64,7 @@ from .music_playback import PlaybackError
 from .podcast_provider import validate_podcast_url
 from .qing_gateway import QingGateway, QingGatewayError, shared_gateway
 from .qing_music_provider import (
-    HAITANGW_COOLDOWN_S,
+    HAITANGW_COOLDOWN_S,  # noqa: F401
     HAITANGW_HOST,
     KUWO_SYCDN_SAN_HOST,
     KUWO_SYCDN_SAN_SUFFIX,
@@ -2121,6 +2123,9 @@ def close_music_hub_sessions() -> int:
     return len(sessions)
 
 
+atexit.register(close_music_hub_sessions)
+
+
 def _is_gateway_timeout_exc(exc: BaseException | None) -> bool:
     if exc is None:
         return False
@@ -2496,7 +2501,11 @@ def _catalog_item_to_track(item: CatalogItem) -> FreeMusicTrack | None:
     if not rid or not title:
         return None
     artist = " / ".join(str(c).strip() for c in (item.creators or ()) if str(c).strip())
-    duration_s = int(round(item.duration)) if isinstance(item.duration, (int, float)) and item.duration > 0 else 0
+    duration_s = (
+        int(item.duration)
+        if isinstance(item.duration, (int, float)) and not isinstance(item.duration, bool) and item.duration > 0
+        else 0
+    )
     cover_url = _upgrade_cover_url(item.artwork_url)
     hint = "AAC 试听" if source == "itunes" else ("MP3 试听" if source == "deezer" else "FLAC")
     return FreeMusicTrack(
@@ -2836,8 +2845,8 @@ class FreeMusicHub:
                     for cid, (exp, url) in self._cover_cache.items()
                     if url and exp > now
                 }
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._cache_path.write_text(
+            durable.atomic_write_text(
+                self._cache_path,
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
@@ -3799,7 +3808,11 @@ class FreeMusicHub:
                     album = str(row.get("collectionName") or "").strip()
                     cov = _upgrade_cover_url(row.get("artworkUrl100") or row.get("artworkUrl60") or "")
                     dur_ms = row.get("trackTimeMillis")
-                    dur_s = int(round(dur_ms / 1000.0)) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 0
+                    dur_s = (
+                        int(dur_ms) // 1000
+                        if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and dur_ms > 0
+                        else 0
+                    )
                     preview = str(row.get("previewUrl") or "").strip()
                     full_id = f"itunes:{tid}"
                     if _is_valid_stream_url(preview):
@@ -4230,10 +4243,8 @@ class FreeMusicHub:
                     else frozenset(("__meta__",))
                 )
                 primary_futs = {fut for fut, s_name in futs.items() if s_name not in meta_lane_names}
-                meta_futs = {fut for fut, s_name in futs.items() if s_name in meta_lane_names}
                 if not primary_futs:
                     primary_futs = set(futs.keys())
-                    meta_futs = set()
 
                 hard_deadline = time.monotonic() + wall_budget
                 effective_deadline = hard_deadline

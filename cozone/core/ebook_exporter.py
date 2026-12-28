@@ -28,6 +28,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
+from . import durable
 from .ebook_ast import (
     CATEGORY_LABELS,
     AnnotationItem,
@@ -301,14 +302,26 @@ def _owned_sibling_temp(out_path: Path | str) -> Iterator[_OwnedTempHandle]:
         suffix=".tmp",
         dir=str(target.parent),
     )
+    fd_owned = True
+    tmp_path = Path(raw_tmp)
+    ident: tuple[int, int] | None = None
     try:
-        st = os.fstat(fd)
-        ident = (st.st_dev, st.st_ino) if st.st_ino else None
-    except OSError:
-        ident = None
-    finally:
+        try:
+            st = os.fstat(fd)
+            ident = (st.st_dev, st.st_ino) if st.st_ino else None
+        except OSError:
+            ident = None
         os.close(fd)
-    handle = _OwnedTempHandle(path=Path(raw_tmp), target=target, ident=ident)
+        fd_owned = False
+        handle = _OwnedTempHandle(path=tmp_path, target=target, ident=ident)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _unlink_if_owned(tmp_path, ident)
+        raise
     try:
         yield handle
     finally:
@@ -348,10 +361,18 @@ def _publish_owned_temp(
                     rfd = os.open(os.fspath(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
                 except FileExistsError:
                     continue
-                os.close(rfd)
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
                 try:
                     _verify_owned_temp(handle)
-                    os.replace(handle.path, candidate)
+                    durable._replace(
+                        handle.path,
+                        candidate,
+                        durable.BACKGROUND_RETRIES,
+                        durable.BACKGROUND_MAX_WAIT,
+                    )
                     handle.committed = True
                     return candidate
                 except BaseException:
@@ -419,6 +440,8 @@ def _atomic_write_bytes(
     with _owned_sibling_temp(out_path) as handle:
         with open(handle.path, "wb") as fh:
             fh.write(payload)
+            fh.flush()
+            durable._sync(fh.fileno())
         _check_cancel(cancel)
         if validator is not None:
             validator(handle.path)

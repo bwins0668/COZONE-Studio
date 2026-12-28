@@ -26,7 +26,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from . import ebook_validation, settings
+from . import durable, ebook_validation, settings
 from .ebook_ast import BookDocument, BookMetadata, ChapterNode
 
 if TYPE_CHECKING:
@@ -399,9 +399,9 @@ def _atomic_write_bytes(target: Path, data: bytes) -> Path:
         with tmp_path.open("wb") as fh:
             fh.write(data)
             fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
+            durable._sync(fh.fileno())
+        durable._replace(tmp_path, target, durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
+    except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -2316,7 +2316,7 @@ def _file_sha256(path: Path) -> str:
 def _atomic_move_file(src: Path, dst: Path) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.replace(src, dst)
+        durable._replace(src, dst, durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
         return dst
     except OSError as exc:
         if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
@@ -2327,9 +2327,9 @@ def _atomic_move_file(src: Path, dst: Path) -> Path:
         with src.open("rb") as rfh, sibling_tmp.open("wb") as wfh:
             shutil.copyfileobj(rfh, wfh, length=STREAM_CHUNK_BYTES)
             wfh.flush()
-            os.fsync(wfh.fileno())
-        os.replace(sibling_tmp, dst)
-    except Exception:
+            durable._sync(wfh.fileno())
+        durable._replace(sibling_tmp, dst, durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
+    except BaseException:
         try:
             sibling_tmp.unlink(missing_ok=True)
         except OSError:

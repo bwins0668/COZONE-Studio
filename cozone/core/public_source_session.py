@@ -6,6 +6,7 @@ not inputs.  Every exchange uses the media transport's disposable owned worker.
 """
 from __future__ import annotations
 
+import atexit
 import base64
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -589,6 +590,9 @@ def close_public_sessions() -> int:
         except Exception:
             pass
     return len(drained)
+
+
+atexit.register(close_public_sessions)
 
 
 def public_session_pool_stats() -> dict[str, int]:

@@ -8,6 +8,7 @@ pagination, and multi-page chapter stitching) without executing any untrusted JS
 from __future__ import annotations
 
 import ast
+import atexit
 import codecs
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -531,6 +532,9 @@ def clear_pooled_http_sessions() -> None:
             sess.close()
         except Exception:
             pass
+
+
+atexit.register(clear_pooled_http_sessions)
 
 
 def _default_http_fetch(

@@ -15,10 +15,11 @@ Focused single-purpose aggregate downloader (CNHiFi & playback engines completel
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import errno
+import importlib
 import inspect
 import logging
 import os
@@ -29,34 +30,64 @@ import struct
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit
 import uuid
 
-import requests
-from requests.adapters import HTTPAdapter
+if TYPE_CHECKING:
+    import requests
+    from .free_music_hub import FreeMusicHub, FreeMusicTrack, ResolvedStream
+    from .qing_gateway import (
+        is_kuwo_sycdn_host,
+        is_kuwo_sycdn_san_error,
+        is_tls_san_mismatch_error,
+    )
 
-from .free_music_hub import (
-    FreeMusicHub,
-    FreeMusicTrack,
-    HIFI_QUALITY_TIERS,
-    ResolvedStream,
-    _is_playlist_input,
-)
-from .live_catalog import PublicHTTPURLError, validate_public_http_url
-from . import music_artwork
-from . import music_lyrics
-from .qing_gateway import (
-    is_kuwo_sycdn_host,
-    is_kuwo_sycdn_san_error,
-    is_tls_san_mismatch_error,
-    kuwo_sycdn_http_fallback_url,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "requests": ("requests", ""),
+    "HTTPAdapter": ("requests.adapters", "HTTPAdapter"),
+    "FreeMusicHub": (".free_music_hub", "FreeMusicHub"),
+    "FreeMusicTrack": (".free_music_hub", "FreeMusicTrack"),
+    "HIFI_QUALITY_TIERS": (".free_music_hub", "HIFI_QUALITY_TIERS"),
+    "ResolvedStream": (".free_music_hub", "ResolvedStream"),
+    "_is_playlist_input": (".free_music_hub", "_is_playlist_input"),
+    "PublicHTTPURLError": (".live_catalog", "PublicHTTPURLError"),
+    "validate_public_http_url": (".live_catalog", "validate_public_http_url"),
+    "music_artwork": (".music_artwork", ""),
+    "music_lyrics": (".music_lyrics", ""),
+    "is_kuwo_sycdn_host": (".qing_gateway", "is_kuwo_sycdn_host"),
+    "is_kuwo_sycdn_san_error": (".qing_gateway", "is_kuwo_sycdn_san_error"),
+    "is_tls_san_mismatch_error": (".qing_gateway", "is_tls_san_mismatch_error"),
+    "kuwo_sycdn_http_fallback_url": (".qing_gateway", "kuwo_sycdn_http_fallback_url"),
+}
+
+
+def _lazy_resolve(name: str) -> Any:
+    g = globals()
+    if name in g:
+        return g[name]
+    mod_name, attr_name = _LAZY_IMPORTS[name]
+    mod = importlib.import_module(mod_name, __package__)
+    val = getattr(mod, attr_name) if attr_name else mod
+    g[name] = val
+    return val
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy_resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
+
 
 _log = logging.getLogger("cozone.music_downloader")
 
 DOWNLOAD_POOL_CONNECTIONS: int = 96
 DOWNLOAD_POOL_MAXSIZE: int = 96
+_MAX_QUEUE_HTTP_SESSIONS: int = 8
 
 # Pure single-source aggregate downloader.
 MUSIC_DOWNLOAD_SOURCES: tuple[tuple[str, str], ...] = (
@@ -64,7 +95,13 @@ MUSIC_DOWNLOAD_SOURCES: tuple[tuple[str, str], ...] = (
 )
 
 # Selectable multi-tier audio qualities for aggregate downloads.
-MUSIC_QUALITY_TIERS: tuple[tuple[str, str, str], ...] = HIFI_QUALITY_TIERS
+MUSIC_QUALITY_TIERS: tuple[tuple[str, str, str], ...] = (
+    ("standard", "标准 128k", "128k"),
+    ("exhigh", "高品 320k", "320k"),
+    ("lossless", "无损 FLAC", "FLAC"),
+    ("hires", "Hi-Res 母带", "Hi-Res"),
+    ("dsd_master", "臻品母带 / DSD", "Master"),
+)
 
 # Quick platform filter tabs for search results.
 AGGREGATE_PLATFORM_FILTERS: tuple[tuple[str, str], ...] = (
@@ -270,7 +307,7 @@ def quality_short_badge(quality: str) -> str:
 
 
 def is_playlist_or_album_query(query: str) -> bool:
-    return bool(_is_playlist_input(str(query or "").strip()))
+    return bool(_lazy_resolve("_is_playlist_input")(str(query or "").strip()))
 
 
 def format_bytes(size: int | float) -> str:
@@ -1287,12 +1324,14 @@ def create_download_session(
     Never disables SSL verification; mounts ``HTTPAdapter(pool_connections=96, pool_maxsize=96)``
     on both ``https://`` and ``http://`` so concurrent music downloads share high-throughput pools.
     """
-    sess = requests.Session()
+    req = _lazy_resolve("requests")
+    adapter_cls = _lazy_resolve("HTTPAdapter")
+    sess = req.Session()
     sess.trust_env = False
     clean_proxy = str(proxy or "").strip() or None
     if clean_proxy:
         sess.proxies = {"http": clean_proxy, "https": clean_proxy}
-    adapter = HTTPAdapter(
+    adapter = adapter_cls(
         pool_connections=max(1, int(pool_connections)),
         pool_maxsize=max(1, int(pool_maxsize)),
     )
@@ -1307,12 +1346,14 @@ def resolve_kuwo_san_fallback_url(url: str | None) -> str:
     Verifies the rewritten URL against :func:`validate_public_http_url` (``resolve_dns=False``)
     and returns ``""`` for any non-``*.sycdn.kuwo.cn`` host, custom port, or invalid URL.
     """
-    fallback = kuwo_sycdn_http_fallback_url(url)
+    fallback = _lazy_resolve("kuwo_sycdn_http_fallback_url")(url)
     if not fallback:
         return ""
+    validate_fn = _lazy_resolve("validate_public_http_url")
+    url_err_cls = _lazy_resolve("PublicHTTPURLError")
     try:
-        return validate_public_http_url(fallback, resolve_dns=False)
-    except PublicHTTPURLError:
+        return validate_fn(fallback, resolve_dns=False)
+    except url_err_cls:
         return ""
 
 
@@ -1336,6 +1377,7 @@ def _stream_url_to_file(
     _check_stopped(stop)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
+    req = _lazy_resolve("requests")
     own_sess = http_session is None
     sess = http_session if http_session is not None else create_download_session(proxy=proxy)
 
@@ -1380,7 +1422,7 @@ def _stream_url_to_file(
                     if status >= 400:
                         if status in (401, 403, 404, 410):
                             raise RuntimeError(f"音频直链返回 HTTP {status}")
-                        raise requests.RequestException(f"HTTP {status}")
+                        raise req.RequestException(f"HTTP {status}")
 
                     resumed = (status == 206 and resume_offset > 0)
                     if not resumed:
@@ -1441,9 +1483,9 @@ def _stream_url_to_file(
                 break
             except InterruptedError:
                 raise
-            except (requests.exceptions.SSLError, ssl.SSLError) as exc:
+            except (req.exceptions.SSLError, ssl.SSLError) as exc:
                 err_url = str(getattr(getattr(exc, "request", None), "url", None) or active_url)
-                if is_kuwo_sycdn_san_error(err_url, exc):
+                if _lazy_resolve("is_kuwo_sycdn_san_error")(err_url, exc):
                     fallback_http = resolve_kuwo_san_fallback_url(err_url)
                     if allow_kuwo_san_http_fallback and fallback_http and not san_fallback_used:
                         _log.warning(
@@ -1472,7 +1514,7 @@ def _stream_url_to_file(
                 if attempt >= attempts:
                     break
                 time.sleep(min(1.5, 0.5 * attempt))
-            except requests.RequestException as exc:
+            except req.RequestException as exc:
                 last_exc = exc
                 attempt += 1
                 if attempt >= attempts:
@@ -1542,7 +1584,7 @@ def _replace_with_retry(src: Path | str, dst: Path | str) -> None:
 # ---------------------------------------------------------------------------
 def _detect_image_info(img: bytes) -> tuple[str, int, int]:
     """Return (mime, width, height) for PNG, JPEG, WebP, or GIF cover bytes."""
-    return music_artwork.inspect_image_info(img)
+    return _lazy_resolve("music_artwork").inspect_image_info(img)
 
 
 def _extract_year_4digit(date_text: str) -> str:
@@ -1629,7 +1671,7 @@ def _build_vorbis_comment_block(
     clean_date = str(date or "").strip()
     if clean_date:
         _upsert("DATE", clean_date)
-    clean_lrc = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+    clean_lrc = _lazy_resolve("music_artwork").normalize_lrc_lyrics(lyrics_lrc)
     if clean_lrc:
         _upsert("LYRICS", clean_lrc)
 
@@ -1713,7 +1755,7 @@ def _tag_flac_file(
         clean_title = str(getattr(track, "title", "") or "").strip()
         clean_artist = str(getattr(track, "artist", "") or "").strip()
         clean_album = str(getattr(track, "album", "") or "").strip()
-        clean_lrc = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+        clean_lrc = _lazy_resolve("music_artwork").normalize_lrc_lyrics(lyrics_lrc)
         eff_track_no = max(0, int(track_number or 0))
         clean_date = str(date or "").strip()
 
@@ -1823,7 +1865,7 @@ def _id3v23_text_frame(frame_id: str, text: str, *, ascii_only: bool = False) ->
 
 
 def _id3v23_uslt_frame(lyrics_text: str, *, language: str = "und") -> bytes:
-    clean = music_artwork.normalize_lrc_lyrics(lyrics_text)
+    clean = _lazy_resolve("music_artwork").normalize_lrc_lyrics(lyrics_text)
     if not clean:
         return b""
     lang_clean = re.sub(r"[^a-z]", "", str(language or "und").strip().lower())
@@ -1936,7 +1978,7 @@ def _tag_mp3_file(
         clean_title = str(getattr(track, "title", "") or "").strip()
         clean_artist = str(getattr(track, "artist", "") or "").strip()
         clean_album = str(getattr(track, "album", "") or "").strip()
-        clean_lrc = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+        clean_lrc = _lazy_resolve("music_artwork").normalize_lrc_lyrics(lyrics_lrc)
         eff_track_no = max(0, int(track_number or 0))
         year4 = _extract_year_4digit(date)
 
@@ -2034,7 +2076,7 @@ def write_lrc_sidecar(
     or ENOSPC-interrupted writes never corrupt or leave orphaned ``.part`` files behind.
     Returns the written ``.lrc`` :class:`Path`, or ``None`` when *lyrics_lrc* is empty.
     """
-    normalized = music_artwork.normalize_lrc_lyrics(lyrics_lrc)
+    normalized = _lazy_resolve("music_artwork").normalize_lrc_lyrics(lyrics_lrc)
     if not normalized:
         return None
 
@@ -2109,7 +2151,7 @@ def embed_lyrics_and_tags(
     """
     path = Path(file_path)
     resolved_ext = (ext or path.suffix.lstrip(".")).strip().lower()
-    eff_lyrics = music_artwork.normalize_lrc_lyrics(
+    eff_lyrics = _lazy_resolve("music_artwork").normalize_lrc_lyrics(
         lyrics_lrc
         or lyrics
         or str(getattr(track, "lyrics_lrc", "") or "")
@@ -2319,7 +2361,7 @@ def _best_effort_fetch_cover(track: FreeMusicTrack, *, proxy: str | None = None,
     if not url or _is_stopped(stop):
         return b""
     try:
-        raw = music_artwork.fetch_cover_bytes(url, timeout=2.5, proxy=proxy)
+        raw = _lazy_resolve("music_artwork").fetch_cover_bytes(url, timeout=2.5, proxy=proxy)
         if raw and len(raw) <= _MAX_COVER_EMBED_BYTES:
             return bytes(raw)
     except Exception:  # noqa: BLE001
@@ -2357,7 +2399,7 @@ def search_music(
 
     _check_stopped(stop)
     is_pl = is_playlist_or_album_query(q)
-    active_hub = hub if hub is not None else FreeMusicHub(proxy=proxy)
+    active_hub = hub if hub is not None else _lazy_resolve("FreeMusicHub")(proxy=proxy)
     cap = max(1, min(int(limit or 36), 200))
 
     def _wrapped_first_wave(rows: list[FreeMusicTrack]) -> None:
@@ -2410,9 +2452,10 @@ def fetch_lyrics_lrc(
     """
     if _is_stopped(stop):
         return ""
+    artwork_mod = _lazy_resolve("music_artwork")
     inline = str(getattr(track, "lyrics_lrc", "") or getattr(track, "lyrics", "") or "").strip()
     if inline:
-        return music_artwork.normalize_lrc_lyrics(inline)
+        return artwork_mod.normalize_lrc_lyrics(inline)
 
     title = str(getattr(track, "title", "") or "").strip()
     artist = str(getattr(track, "artist", "") or "").strip()
@@ -2421,11 +2464,12 @@ def fetch_lyrics_lrc(
     rid = str(getattr(track, "rid", "") or "").strip()
     duration_s = float(getattr(track, "duration_s", 0) or 0)
 
-    if music_lyrics.is_instrumental_track(title, artist, album):
+    lyrics_mod = _lazy_resolve("music_lyrics")
+    if lyrics_mod.is_instrumental_track(title, artist, album):
         return ""
 
     try:
-        lines = music_lyrics.fetch_lyrics_for_track(
+        lines = lyrics_mod.fetch_lyrics_for_track(
             title=title,
             artist=artist,
             source=source,
@@ -2436,8 +2480,8 @@ def fetch_lyrics_lrc(
             proxy=proxy,
         )
         if lines:
-            formatted = music_lyrics.format_lrc_lines(lines)
-            normalized = music_artwork.normalize_lrc_lyrics(formatted)
+            formatted = lyrics_mod.format_lrc_lines(lines)
+            normalized = artwork_mod.normalize_lrc_lyrics(formatted)
             if normalized:
                 return normalized
     except Exception:  # noqa: BLE001
@@ -2446,7 +2490,7 @@ def fetch_lyrics_lrc(
     if _is_stopped(stop):
         return ""
     try:
-        return music_artwork.fetch_track_lrc(
+        return artwork_mod.fetch_track_lrc(
             source=source,
             rid=rid,
             timeout=timeout,
@@ -2548,7 +2592,8 @@ def download_aggregated_track(
                     skipped_existing=1,
                 )
 
-        active_hub = hub if hub is not None else FreeMusicHub(proxy=proxy)
+        active_hub = hub if hub is not None else _lazy_resolve("FreeMusicHub")(proxy=proxy)
+        track_cls = _lazy_resolve("FreeMusicTrack")
         tier_attempts: list[str] = [req_q, *_FALLBACK_LADDER.get(req_q, ())]
         tried_urls: set[str] = set()
         kuwo_san_http_fallbacks: list[tuple[FreeMusicTrack, ResolvedStream, str]] = []
@@ -2566,7 +2611,7 @@ def download_aggregated_track(
         candidate_tracks: list[FreeMusicTrack] = [track]
         seen_track_ids: set[str] = {track.track_id}
         for attached in getattr(track, "candidate_tracks", ()) or ():
-            if isinstance(attached, FreeMusicTrack) and attached.track_id not in seen_track_ids:
+            if isinstance(attached, track_cls) and attached.track_id not in seen_track_ids:
                 seen_track_ids.add(attached.track_id)
                 candidate_tracks.append(attached)
         cross_searched = False
@@ -2883,7 +2928,7 @@ def download_aggregated_track(
                 error=last_err or "未解析到可下载的完整音频直链",
             )
 
-        eff_lyrics = music_artwork.normalize_lrc_lyrics(
+        eff_lyrics = _lazy_resolve("music_artwork").normalize_lrc_lyrics(
             lyrics_lrc
             or str(getattr(track, "lyrics_lrc", "") or "")
             or str(getattr(track, "lyrics", "") or "")
@@ -3037,25 +3082,36 @@ class AggregateDownloadQueue:
         self._on_summary_update = on_summary_update
         self._lock = threading.RLock()
         self._records: dict[str, _QueueRecord] = {}
-        self._sessions: dict[str, requests.Session] = {}
+        self._sessions: OrderedDict[str, requests.Session] = OrderedDict()
         self._closed = False
         self._summary_dirty: bool = True
         self._cached_summary: QueueSummary | None = None
         self._cached_summary_ts: float = 0.0
         self._last_summary_emit_ts: float = 0.0
-        self._pool = ThreadPoolExecutor(
-            max_workers=self._max_workers,
-            thread_name_prefix="cozone-music-dl",
-        )
+        self._pool: ThreadPoolExecutor | None = None
 
     def _get_http_session(self, proxy: str | None) -> requests.Session:
         key = str(proxy or "").strip()
+        evicted: list[requests.Session] = []
         with self._lock:
+            if self._closed:
+                raise InterruptedError("下载队列已关闭")
             sess = self._sessions.get(key)
-            if sess is None:
-                sess = create_download_session(proxy=key or None)
-                self._sessions[key] = sess
-            return sess
+            if sess is not None:
+                self._sessions.move_to_end(key)
+                return sess
+            sess = create_download_session(proxy=key or None)
+            self._sessions[key] = sess
+            self._sessions.move_to_end(key)
+            while len(self._sessions) > _MAX_QUEUE_HTTP_SESSIONS:
+                _old_key, old_sess = self._sessions.popitem(last=False)
+                evicted.append(old_sess)
+        for old_sess in evicted:
+            try:
+                old_sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return sess
 
     @property
     def max_workers(self) -> int:
@@ -3220,6 +3276,11 @@ class AggregateDownloadQueue:
             self._records[task_id] = rec
             self._prune_finished_records_locked()
             self._summary_dirty = True
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="cozone-music-dl",
+                )
             rec.future = self._pool.submit(self._run_task, rec)
             snap = self._snapshot(rec)
 
@@ -3305,28 +3366,41 @@ class AggregateDownloadQueue:
             if snap_to_emit is not None:
                 self._emit(snap_to_emit, force_summary=is_transition)
 
-        res = download_aggregated_track(
-            rec.track,
-            dest_dir=rec.dest_dir,
-            quality=rec.requested_quality,
-            proxy=proxy,
-            stop=rec.stop_event,
-            on_progress=_on_progress,
-            on_stage=_on_stage,
-            hub=hub,
-            http_session=self._get_http_session(proxy),
-            skip_existing=rec.skip_existing,
-            organize_by_artist=rec.organize_by_artist,
-            embed_metadata=rec.embed_metadata,
-            fetch_cover=rec.fetch_cover,
-            naming_template=rec.naming_template,
-            track_number=rec.track_number,
-            date=rec.date,
-            lyrics_lrc=rec.lyrics_lrc,
-            embed_lyrics=rec.embed_lyrics,
-            lrc_sidecar=rec.lrc_sidecar,
-            fetch_lyrics=rec.fetch_lyrics,
-        )
+        try:
+            sess = self._get_http_session(proxy)
+            res = download_aggregated_track(
+                rec.track,
+                dest_dir=rec.dest_dir,
+                quality=rec.requested_quality,
+                proxy=proxy,
+                stop=rec.stop_event,
+                on_progress=_on_progress,
+                on_stage=_on_stage,
+                hub=hub,
+                http_session=sess,
+                skip_existing=rec.skip_existing,
+                organize_by_artist=rec.organize_by_artist,
+                embed_metadata=rec.embed_metadata,
+                fetch_cover=rec.fetch_cover,
+                naming_template=rec.naming_template,
+                track_number=rec.track_number,
+                date=rec.date,
+                lyrics_lrc=rec.lyrics_lrc,
+                embed_lyrics=rec.embed_lyrics,
+                lrc_sidecar=rec.lrc_sidecar,
+                fetch_lyrics=rec.fetch_lyrics,
+            )
+        except InterruptedError:
+            title_disp = f"{rec.track.artist} - {rec.track.title}" if rec.track.artist else rec.track.title
+            res = MusicDownloadResult(
+                ok=False,
+                source="aggregate",
+                title=title_disp,
+                dest_dir=rec.dest_dir,
+                requested_quality=rec.requested_quality,
+                cancelled=True,
+                error="下载已取消",
+            )
 
         with self._lock:
             rec.result = res
@@ -3470,13 +3544,15 @@ class AggregateDownloadQueue:
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True
+            pool = self._pool
             sessions = list(self._sessions.values())
             self._sessions.clear()
         self.cancel_all()
-        try:
-            self._pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:  # noqa: BLE001
-            pass
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
         for sess in sessions:
             try:
                 sess.close()

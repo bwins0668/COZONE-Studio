@@ -15,6 +15,8 @@ error must fall back to another resolver rather than fabricate a file.
 """
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -124,7 +126,8 @@ _KNOWN_ENCODE_TYPES = frozenset((
     "flac", "mp3", "m4a", "aac", "wav", "ogg", "opus", "alac", "ape", "wv", "dsf", "dff", "eac3", "ac3",
 ))
 _MAX_AUDIO_BYTES = 64 * 1024 ** 3
-_SHARED = {}
+_MAX_SHARED_GATEWAYS = 8
+_SHARED: OrderedDict[str, QingGateway] = OrderedDict()
 _SHARED_LOCK = threading.Lock()
 _GATEWAY_BREAKER_LOCK = threading.Lock()
 _GATEWAY_BASE_COOLDOWN_UNTIL: dict[str, float] = {}
@@ -557,12 +560,43 @@ def normalize_gateway_metadata(data: dict, requested_level: str) -> dict:
 
 def shared_gateway(proxy=None):
     """One anonymous ticket/session for all music providers in this process."""
-    key = proxy or ""
+    if proxy is not None and not isinstance(proxy, str):
+        return QingGateway(proxy=proxy)
+    key = (proxy or "").strip()
+    evicted: list[QingGateway] = []
     with _SHARED_LOCK:
         client = _SHARED.get(key)
-        if client is None:
-            client = _SHARED[key] = QingGateway(proxy=proxy)
-        return client
+        if client is not None:
+            _SHARED.move_to_end(key)
+            return client
+        client = QingGateway(proxy=proxy)
+        _SHARED[key] = client
+        _SHARED.move_to_end(key)
+        while len(_SHARED) > _MAX_SHARED_GATEWAYS:
+            _old_key, old_client = _SHARED.popitem(last=False)
+            evicted.append(old_client)
+    for old_client in evicted:
+        try:
+            old_client.close()
+        except Exception:
+            pass
+    return client
+
+
+def close_shared_gateways() -> int:
+    """Close and drain all cached process-local QingGateway instances."""
+    with _SHARED_LOCK:
+        clients = list(_SHARED.values())
+        _SHARED.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+    return len(clients)
+
+
+atexit.register(close_shared_gateways)
 
 
 class QingGatewayError(ValueError):
@@ -1340,6 +1374,7 @@ __all__ = [
     "SOURCES",
     "SUPPORTED_LEVELS",
     "build_gateway_session",
+    "close_shared_gateways",
     "guard_kuwo_sycdn_url",
     "is_gateway_tripped",
     "is_kuwo_sycdn_host",

@@ -28,6 +28,20 @@ from typing import Any, Callable
 import unicodedata
 from urllib.parse import urlsplit
 
+from .bilibili_music_provider import (
+    BILI_AUDIO_ID_320K,
+    BILI_AUDIO_ID_DOLBY,
+    BILI_AUDIO_ID_HIRES_FLAC,
+    BilibiliMusicProvider,
+    ensure_bili_header_proxy_url,
+    extract_bili_ytdlp_audio_stream,
+    is_bili_cdn_url,
+    is_bili_header_proxy_url_active,
+    is_safe_public_media_url,
+)
+from .live_catalog import PublicHTTPURLError, validate_public_http_url
+
+
 class _LazyYtDlpProxy:
     """Zero-startup-cost proxy that imports ``yt_dlp`` only on first attribute access.
 
@@ -60,19 +74,6 @@ class _LazyYtDlpProxy:
 
 
 yt_dlp: Any = _LazyYtDlpProxy()
-
-from .bilibili_music_provider import (
-    BILI_AUDIO_ID_320K,
-    BILI_AUDIO_ID_DOLBY,
-    BILI_AUDIO_ID_HIRES_FLAC,
-    BilibiliMusicProvider,
-    ensure_bili_header_proxy_url,
-    extract_bili_ytdlp_audio_stream,
-    is_bili_cdn_url,
-    is_bili_header_proxy_url_active,
-    is_safe_public_media_url,
-)
-from .live_catalog import PublicHTTPURLError, validate_public_http_url
 
 MIN_FULL_TRACK_DURATION_S: int = 65
 MAX_STANDARD_DURATION_S: int = 1200
@@ -698,7 +699,7 @@ def _resolve_via_bili_provider_direct(
         for item in page.items:
             if _is_stopped(stop):
                 return None
-            dur = int(round(item.duration or 0))
+            dur = int(item.duration or 0)
             if dur < MIN_FULL_TRACK_DURATION_S:
                 continue
             cand_compact = _compact_alnum(item.title)
@@ -739,7 +740,7 @@ def _resolve_via_bili_provider_direct(
                 "source": "bili",
                 "source_label": "哔哩哔哩",
                 "cover_url": "",
-                "duration_s": int(round(best_item.duration or 0)),
+                "duration_s": int(best_item.duration or 0),
                 "headers": headers,
             }
     except Exception:

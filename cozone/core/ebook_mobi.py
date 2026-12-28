@@ -18,6 +18,7 @@ import tempfile
 import time
 import zlib
 
+from . import durable
 from .ebook_ast import (
     AnnotationItem,
     BookDocument,
@@ -1551,28 +1552,41 @@ def _export_kindle_container(
     payload = _build_palmdb_container(meta.title, all_records)
     _notify_progress(progress_cb, text_rec_count + 1, total_steps, meta.title)
 
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".tmp_ebook_",
-        suffix=f".{fmt_name}",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
+    fd: int | None = None
+    fd_owned = False
+    tmp_path: Path | None = None
     try:
-        with os.fdopen(fd, "wb") as handle:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp_ebook_",
+            suffix=f".{fmt_name}",
+            dir=str(target.parent),
+        )
+        fd_owned = True
+        tmp_path = Path(tmp_name)
+        handle = os.fdopen(fd, "wb")
+        fd_owned = False
+        with handle:
             handle.write(payload)
             handle.flush()
+            durable._sync(handle.fileno())
         _check_cancel(cancel)
         validate_ebook_file(tmp_path, fmt_name, cancel=cancel)
         roundtrip = parse_mobi_file(tmp_path, cancel=cancel)
         if not roundtrip.chapters:
             raise ValueError("MOBI/AZW3 导出自检失败：回读章节为空")
-        os.replace(tmp_path, target)
+        durable._replace(tmp_path, target, durable.BACKGROUND_RETRIES, durable.BACKGROUND_MAX_WAIT)
     except BaseException:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        if fd_owned and fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd_owned = False
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
     _notify_progress(progress_cb, total_steps, total_steps, meta.title)
