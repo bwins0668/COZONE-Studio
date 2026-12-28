@@ -1052,6 +1052,8 @@ class LiveHubPage(QWidget):
         self._recent_strip_buttons: list[QPushButton] = []
         self._syncing_nav_mode = False
         self._live_empty_mode = "no_channels"
+        self._applied_stage_theme_sig: tuple | None = None
+        self._applied_failover_state: str = "warn"
         self._epg_refresh_timer = self._new_single_shot_timer(120, self._flush_epg_refresh)
         self._health_store: LiveHealthStore | None = health_store
         self._health_store_worker: FnWorker | None = None
@@ -2015,38 +2017,47 @@ class LiveHubPage(QWidget):
         return drawer
 
     def _apply_overlay_theme_styles(self) -> None:
+        qapp = QApplication.instance()
+        has_global_qss = bool(
+            isinstance(qapp, QApplication) and "QMainWindow#ogStudio" in qapp.styleSheet()
+        )
+        keypad_osd = self.__dict__.get("_keypad_osd")
+        stage_osd = self.__dict__.get("_stage_osd")
+        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
+        fs_drawer = self.__dict__.get("_fs_drawer")
+        fs_title = self.__dict__.get("_fs_title")
+        if has_global_qss:
+            for w in (keypad_osd, stage_osd, fs_epg_bar, fs_drawer, fs_title):
+                if _qt_valid(w) and w.styleSheet():
+                    w.setStyleSheet("")
+            return
         surface = studio_theme.token("surface")
         surface3 = studio_theme.token("surface3")
         text_col = studio_theme.token("text")
         border_strong = studio_theme.token("border_strong")
-        keypad_osd = self.__dict__.get("_keypad_osd")
         if _qt_valid(keypad_osd):
             keypad_osd.setStyleSheet(
                 f"#studioLiveKeypadOsd {{ background: {surface3}; color: {text_col}; "
-                f"border: 1px solid {border_strong}; border-radius: 10px; "
+                f"border: 1px solid {border_strong}; border-radius: 12px; "
                 f"padding: 6px 16px; font-weight: 700; }}"
             )
-        stage_osd = self.__dict__.get("_stage_osd")
         if _qt_valid(stage_osd):
             stage_osd.setStyleSheet(
                 f"#studioLiveStageOsd {{ background: {surface3}; color: {text_col}; "
-                f"border: 1px solid {border_strong}; border-radius: 10px; "
+                f"border: 1px solid {border_strong}; border-radius: 12px; "
                 f"padding: 6px 14px; font-weight: 600; }}"
             )
-        fs_epg_bar = self.__dict__.get("_fs_epg_bar")
         if _qt_valid(fs_epg_bar):
             fs_epg_bar.setStyleSheet(
                 f"#studioLiveFsEpgBar {{ background: {surface3}; color: {text_col}; "
                 f"border: 1px solid {border_strong}; border-radius: 8px; }}"
                 f"#studioLiveFsEpgTitle {{ color: {text_col}; background: transparent; border: none; font-weight: 600; }}"
             )
-        fs_drawer = self.__dict__.get("_fs_drawer")
         if _qt_valid(fs_drawer):
             fs_drawer.setStyleSheet(
                 f"#studioLiveFsDrawer {{ background: {surface}; "
                 f"border-right: 1px solid {border_strong}; }}"
             )
-        fs_title = self.__dict__.get("_fs_title")
         if _qt_valid(fs_title):
             fs_title.setStyleSheet(f"color: {text_col};")
 
@@ -2226,9 +2237,62 @@ class LiveHubPage(QWidget):
             self._policy_toggle_btn.setIcon(_theme_icon("sliders", role, 13, fallback="settings"))
 
     def _apply_stage_theme_styles(self) -> None:
+        if getattr(self, "_closed", False) or not _qt_valid(self):
+            return
+        qapp = QApplication.instance()
+        has_global_qss = bool(
+            isinstance(qapp, QApplication) and "QMainWindow#ogStudio" in qapp.styleSheet()
+        )
+        fb = self.__dict__.get("failover_banner")
+        failover_state = str(fb.property("state") or "warn") if _qt_valid(fb) else "warn"
+        dir_built = "_dir_scroll_content" in self.__dict__
+        stage_sig = (
+            has_global_qss,
+            studio_theme.name,
+            studio_theme.accent_key,
+            studio_theme.density,
+            int(getattr(studio_theme, "scale_pct", 100) or 100),
+            "" if has_global_qss else failover_state,
+            False if has_global_qss else dir_built,
+        )
+        if stage_sig == getattr(self, "_applied_stage_theme_sig", None):
+            if has_global_qss and _qt_valid(fb):
+                prev_fb_state = getattr(self, "_applied_failover_state", None)
+                if prev_fb_state != failover_state:
+                    self._applied_failover_state = failover_state
+                    st = fb.style()
+                    if st is not None:
+                        st.unpolish(fb)
+                        st.polish(fb)
+            return
+        self._applied_stage_theme_sig = stage_sig
+        self._applied_failover_state = failover_state
+        self._apply_overlay_theme_styles()
+        if has_global_qss:
+            for attr in (
+                "epg_panel",
+                "stage_ctrl_bar",
+                "channel_detail_card",
+                "_policy_panel",
+                "failover_banner",
+                "failover_banner_lbl",
+                "recent_filter_pill",
+                "favorite_filter_pill",
+                "recent_strip_wrap",
+                "_catalog_mode_bar",
+                "_dir_scroll_content",
+            ):
+                w = self.__dict__.get(attr)
+                if _qt_valid(w) and w.styleSheet():
+                    w.setStyleSheet("")
+            if _qt_valid(fb):
+                st = fb.style()
+                if st is not None:
+                    st.unpolish(fb)
+                    st.polish(fb)
+            return
         div = studio_theme.token("divider")
         card2 = studio_theme.token("card2")
-        surface = studio_theme.token("surface")
         surface3 = studio_theme.token("surface3")
         text_col = studio_theme.token("text")
         border_strong = studio_theme.token("border_strong")
@@ -2267,7 +2331,6 @@ class LiveHubPage(QWidget):
             self._policy_panel.setStyleSheet(
                 f"#studioLivePolicyPanel {{ background: {card2}; border: 1px solid {div}; border-radius: 8px; }}"
             )
-        self._apply_overlay_theme_styles()
         if hasattr(self, "failover_banner"):
             is_err = self.failover_banner.property("state") == "err"
             banner_bg = studio_theme.token("err_bg" if is_err else "card2")
@@ -2286,7 +2349,7 @@ class LiveHubPage(QWidget):
             accent_fg = studio_theme.token("accent_fg")
             pill_qss_tpl = (
                 "#{oid} {{ background: {card2}; color: {text}; "
-                "border: 1px solid {border}; border-radius: 14px; "
+                "border: 1px solid {border}; border-radius: 13px; "
                 "padding: 4px 10px; font-weight: 500; }}"
                 "#{oid}:hover {{ background: {hover}; border-color: {bstrong}; }}"
                 "#{oid}:checked {{ background: {abg}; color: {accent}; "
@@ -2336,8 +2399,9 @@ class LiveHubPage(QWidget):
                     f"QPushButton[liveModeBtn='true']:hover {{ background: {hover_col}; }}"
                     f"QPushButton[liveModeBtn='true']:checked {{ background: {accent_col}; color: {accent_fg}; font-weight: 600; }}"
                 )
-            if hasattr(self, "_dir_scroll_content"):
-                self._dir_scroll_content.setStyleSheet(
+            dir_content = self.__dict__.get("_dir_scroll_content")
+            if _qt_valid(dir_content):
+                dir_content.setStyleSheet(
                     f"QPushButton[liveCatChip='true'] {{ background: {surface3}; color: {text_col}; "
                     f"border: 1px solid {border_strong}; border-radius: 6px; padding: 3px 8px; font-size: 12px; text-align: left; }}"
                     f"QPushButton[liveCatChip='true']:hover {{ background: {hover_col}; border-color: {accent_col}; }}"
@@ -4442,7 +4506,6 @@ class LiveHubPage(QWidget):
             else (lambda _u: None)
         )
         allow_logo_prefetch = self._epg_auto_refresh_allowed()
-        epg_service = self.epg_service
 
         def _build_virtual_row(idx: int, channel: LiveChannel) -> VirtualChannelRow:
             is_yt = channel.source_type == "youtube_live"
@@ -8605,6 +8668,14 @@ class LiveHubPage(QWidget):
             release(worker)
         self._record_finalize_workers.clear()
         self.stop_playback()
+        hs = self._health_store
+        if hs is not None:
+            close_hs = getattr(hs, "close", None)
+            if callable(close_hs):
+                try:
+                    close_hs()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _LOG.debug("health_store close on shutdown failed: %s", exc)
         try:
             self.epg_service.shutdown()
         except (RuntimeError, OSError) as exc:

@@ -156,7 +156,7 @@ TOKENS: dict[str, dict[str, str]] = {
         "divider": "#d7d2c9",
         "text": "#35322e",
         "muted": "#5c5750",
-        "subtle": "#635e57",
+        "subtle": "#615c55",
         "disabled": "#8a857d",
         "hover": "#dfdbd3",
         "pressed": "#d3cec4",
@@ -995,6 +995,713 @@ def studio_icon(name: str, color_hex: str, size: int = 16, dpr: float | None = N
 _COMPILED_QSS_CACHE: dict[tuple[str, str, str, int], str] = {}
 
 
+def _build_music_downloader_qss_from_tokens(t: dict[str, str]) -> str:
+    return f"""
+    /* Aggregate Music Downloader Page (hoisted global rules) */
+    QWidget#musicDownloaderPage {{
+        background: {t['bg']};
+        color: {t['text']};
+    }}
+    QFrame#musicDlSearchCard, QFrame#musicDlQueueDock,
+    QFrame#musicDlEmptyPanel, QFrame#musicDlBatchToolbar {{
+        background: {t['card']};
+        border: 1px solid {t['border']};
+        border-radius: 12px;
+    }}
+    QFrame#musicDlHistoryPanel {{
+        background: transparent;
+        border: none;
+    }}
+    QLabel#musicDlPageTitle, QLabel#musicDlEmptyTitle,
+    QLabel#musicDlRowTitle, QLabel#musicDlHistoryTitle {{
+        color: {t['text']};
+        background: transparent;
+    }}
+    QLabel#musicDlPageSub, QLabel#musicDlStatusLbl, QLabel#musicDlEmptyHint,
+    QLabel#musicDlChipHdr, QLabel#musicDlRowSub, QLabel#musicDlRowIdx,
+    QLabel#musicDlRowDur, QLabel#musicDlPrefLbl, QLabel#musicDlBatchSummary,
+    QLabel#musicDlHistoryDetail, QLabel#musicDlHistoryEmpty, QLabel#musicDlHistoryCap {{
+        color: {t['muted']};
+        background: transparent;
+    }}
+    QLineEdit#musicDlSearchEdit {{
+        background: {t['input']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 8px;
+        padding: 4px 12px;
+        selection-background-color: {t['accent']};
+        selection-color: {t['accent_fg']};
+    }}
+    QLineEdit#musicDlSearchEdit:focus {{
+        border: 1px solid {t['accent']};
+    }}
+    QComboBox#musicDlQualityCombo, QComboBox#musicDlRowQuality,
+    QComboBox#musicDlTemplateCombo {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 8px;
+        padding: 3px 10px;
+    }}
+    QComboBox#musicDlQualityCombo:hover, QComboBox#musicDlRowQuality:hover,
+    QComboBox#musicDlTemplateCombo:hover {{
+        border-color: {t['accent']};
+    }}
+    QComboBox#musicDlQualityCombo QAbstractItemView,
+    QComboBox#musicDlRowQuality QAbstractItemView,
+    QComboBox#musicDlTemplateCombo QAbstractItemView {{
+        background: {t['card']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        selection-background-color: {t['accent_bg']};
+        selection-color: {t['accent']};
+    }}
+    QPushButton#musicDlSearchBtn, QPushButton#musicDlBatchBtn {{
+        background: {t['accent']};
+        color: {t['accent_fg']};
+        border: none;
+        border-radius: 8px;
+        padding: 4px 12px;
+        font-weight: 600;
+    }}
+    QPushButton#musicDlSearchBtn:hover, QPushButton#musicDlBatchBtn:hover {{
+        background: {t['accent_hover']};
+    }}
+    QPushButton#musicDlSourcesBtn, QPushButton#musicDlDirBtn, QPushButton#musicDlOpenDirBtn,
+    QPushButton#musicDlUtilBtn, QPushButton#musicDlQuickChip, QPushButton#musicDlQueueActionBtn,
+    QPushButton#musicDlHistoryToggleBtn, QPushButton#musicDlQueueToggleBtn {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 8px;
+        padding: 4px 10px;
+    }}
+    QPushButton#musicDlSourcesBtn:hover, QPushButton#musicDlDirBtn:hover,
+    QPushButton#musicDlOpenDirBtn:hover, QPushButton#musicDlUtilBtn:hover,
+    QPushButton#musicDlQuickChip:hover, QPushButton#musicDlQueueActionBtn:hover,
+    QPushButton#musicDlHistoryToggleBtn:hover, QPushButton#musicDlQueueToggleBtn:hover {{
+        border-color: {t['accent']};
+        color: {t['text']};
+    }}
+    QPushButton#musicDlHistoryToggleBtn:checked, QPushButton#musicDlQueueToggleBtn:checked {{
+        background: {t['accent_bg']};
+        color: {t['accent']};
+        border-color: {t['accent']};
+        font-weight: 600;
+    }}
+    QPushButton#musicDlFilterPill {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 13px;
+        padding: 2px 10px;
+    }}
+    QPushButton#musicDlFilterPill:checked {{
+        background: {t['accent_bg']};
+        color: {t['accent']};
+        border-color: {t['accent']};
+        font-weight: 600;
+    }}
+    QCheckBox#musicDlArtistDirChk, QCheckBox#musicDlLrcSidecarChk,
+    QCheckBox#musicDlEmbedLyricsChk {{
+        color: {t['text']};
+        spacing: 6px;
+    }}
+    QScrollArea#musicDlResultsScroll, QWidget#musicDlResultsContainer,
+    QScrollArea#musicDlHistoryScroll, QWidget#musicDlHistoryContainer {{
+        background: transparent;
+        border: none;
+    }}
+    QFrame#musicDlTrackRow {{
+        background: {t['card']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+    }}
+    QFrame#musicDlTrackRow:hover {{
+        border-color: {t['accent']};
+        background: {t['card2']};
+    }}
+    QFrame#musicDlHistoryRow {{
+        background: {t['card2']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+    }}
+    QLabel#musicDlQualityBadge {{
+        background: {t['card2']};
+        color: {t['muted']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 6px;
+        padding: 2px 7px;
+        font-weight: 600;
+    }}
+    QLabel#musicDlQualityBadge[lossless="true"] {{
+        background: {t['accent_bg']};
+        color: {t['accent']};
+        border: 1px solid {t['accent']};
+    }}
+    QLabel#musicDlHistoryBadge {{
+        background: {t['accent_bg']};
+        color: {t['accent']};
+        border-radius: 6px;
+        padding: 2px 7px;
+        font-weight: 600;
+    }}
+    QLabel#musicDlHistoryBadge[tone="ok"] {{
+        background: {t['ok_bg']};
+        color: {t['ok']};
+    }}
+    QLabel#musicDlHistoryBadge[tone="danger"] {{
+        background: {t['err_bg']};
+        color: {t['err']};
+    }}
+    QLabel#musicDlRowStateLbl[tone="accent"] {{
+        color: {t['accent']};
+        background: transparent;
+    }}
+    QLabel#musicDlRowStateLbl[tone="ok"] {{
+        color: {t['ok']};
+        background: transparent;
+    }}
+    QLabel#musicDlRowStateLbl[tone="warn"] {{
+        color: {t['warn']};
+        background: transparent;
+    }}
+    QLabel#musicDlRowStateLbl[tone="danger"] {{
+        color: {t['err']};
+        background: transparent;
+    }}
+    QLabel#musicDlRowStateLbl[tone="muted"] {{
+        color: {t['muted']};
+        background: transparent;
+    }}
+    QPushButton#musicDlRowBtn, QPushButton#musicDlHistoryRowBtn {{
+        background: {t['accent_bg']};
+        color: {t['accent']};
+        border: 1px solid {t['accent']};
+        border-radius: 8px;
+        padding: 3px 10px;
+        font-weight: 600;
+    }}
+    QPushButton#musicDlRowBtn:hover, QPushButton#musicDlHistoryRowBtn:hover {{
+        background: {t['accent']};
+        color: {t['accent_fg']};
+    }}
+    QPushButton#musicDlRowBtn[tone="done"], QPushButton#musicDlHistoryRowBtn[tone="done"] {{
+        background: {t['ok_bg']};
+        color: {t['ok']};
+        border: 1px solid {t['ok']};
+    }}
+    QPushButton#musicDlRowBtn[tone="done"]:hover, QPushButton#musicDlHistoryRowBtn[tone="done"]:hover {{
+        background: {t['ok']};
+        color: {t['accent_fg']};
+    }}
+    QPushButton#musicDlRowBtn[tone="cancel"], QPushButton#musicDlQueueCancelBtn {{
+        background: {t['err_bg']};
+        color: {t['err']};
+        border: 1px solid {t['err']};
+        border-radius: 8px;
+        padding: 3px 10px;
+        font-weight: 600;
+    }}
+    QPushButton#musicDlRowBtn[tone="cancel"]:hover, QPushButton#musicDlQueueCancelBtn:hover {{
+        background: {t['err']};
+        color: {t['accent_fg']};
+    }}
+    QPushButton#musicDlRowBtn[tone="retry"], QPushButton#musicDlHistoryRowBtn[tone="retry"] {{
+        background: {t['card2']};
+        color: {t['warn']};
+        border: 1px solid {t['warn']};
+    }}
+    QPushButton#musicDlRowBtn[tone="retry"]:hover, QPushButton#musicDlHistoryRowBtn[tone="retry"]:hover {{
+        background: {t['warn']};
+        color: {t['accent_fg']};
+    }}
+    QProgressBar#musicDlRowProgress, QProgressBar#musicDlQueueProgress {{
+        background: {t['track']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 4px;
+    }}
+    QProgressBar#musicDlRowProgress::chunk, QProgressBar#musicDlQueueProgress::chunk {{
+        background: {t['accent']};
+        border-radius: 4px;
+    }}
+    QLabel#musicDlQueueTitle {{
+        color: {t['text']};
+        font-weight: 600;
+        background: transparent;
+    }}
+    QLabel#musicDlQueueSpeed {{
+        color: {t['accent']};
+        background: transparent;
+    }}
+    """
+
+
+def build_music_downloader_qss(th: str, *, accent_key: str = "cobalt") -> str:
+    """Compile standalone fallback stylesheet for MusicHubPage when global ogStudio QSS is inactive."""
+    return _build_music_downloader_qss_from_tokens(resolved_tokens(th, accent_key))
+
+
+def _build_transfers_page_qss_from_tokens(t: dict[str, str], m: dict[str, int], *, is_dark: bool) -> str:
+    bg_hex = t["bg"]
+    surface_hex = t["surface"]
+    card_hex = t["card"]
+    card2_hex = t["card2"]
+    input_hex = t["input"]
+    hover_hex = t["hover"]
+    pressed_hex = t["pressed"]
+    sel_hex = t["sel"]
+    divider_hex = t["divider"]
+    border_hex = t["qss_border"]
+    border_strong_hex = t["qss_border_strong"]
+    border_solid_hex = t["border_strong"]
+    accent_hex = t["accent"]
+    err_bg_hex = t["err_bg"]
+
+    pri_bg = t["accent"]
+    pri_hover = t["accent_hover"]
+    pri_pressed = t["accent_pressed"]
+    pri_fg = ensure_wcag_contrast(t["accent_fg"], (pri_bg, pri_hover, pri_pressed), min_ratio=4.5)
+
+    all_surfaces = (bg_hex, surface_hex, card_hex, card2_hex, input_hex, hover_hex, sel_hex)
+    text_fg = ensure_wcag_contrast(t["text"], all_surfaces, min_ratio=4.5)
+    muted_fg = ensure_wcag_contrast(t["muted"], all_surfaces, min_ratio=4.5)
+    subtle_fg = ensure_wcag_contrast(
+        t["subtle"], (bg_hex, surface_hex, card_hex, card2_hex, input_hex), min_ratio=4.5
+    )
+    disabled_fg = t["disabled"]
+
+    seg_pill_bg = card2_hex if is_dark else card_hex
+    seg_idle_fg = ensure_wcag_contrast(t["muted"], (input_hex, hover_hex), min_ratio=4.5)
+    seg_active_fg = ensure_wcag_contrast(t["text"], (seg_pill_bg, input_hex), min_ratio=4.5)
+
+    btn_fg = ensure_wcag_contrast(t["text"], (card2_hex, hover_hex, pressed_hex), min_ratio=4.5)
+    ghost_fg = ensure_wcag_contrast(
+        t["muted"], (bg_hex, surface_hex, card_hex, card2_hex, hover_hex), min_ratio=4.5
+    )
+    pill_idle_fg = ensure_wcag_contrast(
+        t["muted"], (bg_hex, surface_hex, card_hex, card2_hex), min_ratio=4.5
+    )
+
+    ok_on_surface = ensure_wcag_contrast(t["ok"], (surface_hex, card_hex), min_ratio=4.5)
+    warn_on_surface = ensure_wcag_contrast(t["warn"], (surface_hex, card_hex), min_ratio=4.5)
+    err_on_surface = ensure_wcag_contrast(t["err"], (surface_hex, card_hex), min_ratio=4.5)
+    err_on_badge = ensure_wcag_contrast(t["err"], (err_bg_hex,), min_ratio=4.5)
+
+    card_r = int(m["card_r"])
+    btn_py = int(m["btn_py"])
+    btn_px = int(m["btn_px"])
+    pill_py = int(m["pill_py"])
+    pill_px = int(m["pill_px"])
+
+    return f"""
+    /* Transfers Hub Page (hoisted global WCAG AA rules) */
+    QWidget#studioTransfersPage {{
+        background: {bg_hex};
+        color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QLabel {{
+        background: transparent;
+        color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QLabel[role="title"],
+    QWidget#studioTransfersPage QLabel[role="section"],
+    QWidget#studioTransfersPage QLabel[role="strong"] {{
+        color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QLabel[role="muted"] {{
+        color: {muted_fg};
+    }}
+    QWidget#studioTransfersPage QLabel[role="subtle"] {{
+        color: {subtle_fg};
+    }}
+    QWidget#studioTransfersPage QLabel[role="ok"] {{
+        color: {ok_on_surface};
+    }}
+    QWidget#studioTransfersPage QLabel[role="warn"] {{
+        color: {warn_on_surface};
+    }}
+    QWidget#studioTransfersPage QLabel[role="err"],
+    QWidget#studioTransfersPage QLabel[role="danger"] {{
+        color: {err_on_surface};
+    }}
+    QWidget#studioTransfersPage QFrame#studioSegmentBox {{
+        background: {input_hex};
+        border: 1px solid {border_hex};
+        border-radius: 8px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton {{
+        background: transparent;
+        color: {seg_idle_fg};
+        border: none;
+        border-radius: 6px;
+        padding: 5px 12px;
+        font-weight: 500;
+    }}
+    QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton:hover {{
+        color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QFrame#studioSegmentBox QPushButton:checked {{
+        background: transparent;
+        color: {seg_active_fg};
+        font-weight: 600;
+    }}
+    QWidget#studioTransfersPage QFrame#studioCard,
+    QWidget#studioTransfersPage QFrame[card="true"] {{
+        background: {card_hex};
+        border: 1px solid {border_hex};
+        border-radius: {card_r}px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioSurfaceCard {{
+        background: {surface_hex};
+        border: 1px solid {border_hex};
+        border-radius: {card_r}px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioKpiCard {{
+        background: {surface_hex};
+        border: 1px solid {border_hex};
+        border-radius: 12px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioSplitInspector {{
+        background: {surface_hex};
+        border: 1px solid {border_strong_hex};
+        border-radius: {card_r}px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioInlineCodeBar,
+    QWidget#studioTransfersPage QFrame#studioBulkBar {{
+        background: {card2_hex};
+        border: 1px solid {accent_hex};
+        border-radius: 12px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioEmptyState {{
+        background: transparent;
+        border: 1px solid {border_hex};
+        border-radius: 12px;
+    }}
+    QWidget#studioTransfersPage QFrame#studioDialogDivider {{
+        background: {divider_hex};
+        border: none;
+    }}
+    QWidget#studioTransfersPage QLineEdit,
+    QWidget#studioTransfersPage QPlainTextEdit,
+    QWidget#studioTransfersPage QComboBox {{
+        background: {input_hex};
+        color: {text_fg};
+        border: 1px solid {border_hex};
+        border-radius: 8px;
+        padding: 6px 10px;
+        selection-background-color: {sel_hex};
+        selection-color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QLineEdit:focus,
+    QWidget#studioTransfersPage QPlainTextEdit:focus,
+    QWidget#studioTransfersPage QComboBox:focus {{
+        border: 1px solid {accent_hex};
+    }}
+    QWidget#studioTransfersPage QCheckBox {{
+        color: {text_fg};
+        spacing: 8px;
+    }}
+    QWidget#studioTransfersPage QPushButton {{
+        background: {card2_hex};
+        color: {btn_fg};
+        border: 1px solid {border_hex};
+        border-radius: 8px;
+        padding: {btn_py}px {btn_px}px;
+        font-weight: 500;
+    }}
+    QWidget#studioTransfersPage QPushButton:hover {{
+        background: {hover_hex};
+        color: {text_fg};
+        border-color: {border_strong_hex};
+    }}
+    QWidget#studioTransfersPage QPushButton:pressed {{
+        background: {pressed_hex};
+        color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QPushButton:disabled {{
+        background: {card_hex};
+        color: {disabled_fg};
+        border-color: {border_hex};
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="primary"] {{
+        background: {pri_bg};
+        color: {pri_fg};
+        border: 1px solid {pri_bg};
+        border-radius: 8px;
+        font-weight: 600;
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="primary"]:hover {{
+        background: {pri_hover};
+        color: {pri_fg};
+        border-color: {pri_hover};
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="primary"]:pressed {{
+        background: {pri_pressed};
+        color: {pri_fg};
+        border-color: {pri_pressed};
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="ghost"] {{
+        background: transparent;
+        color: {ghost_fg};
+        border: 1px solid transparent;
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="ghost"]:hover {{
+        background: {hover_hex};
+        color: {text_fg};
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="danger"] {{
+        background: {err_bg_hex};
+        color: {err_on_badge};
+        border: 1px solid {err_on_badge};
+        font-weight: 600;
+    }}
+    QWidget#studioTransfersPage QPushButton[pill="true"] {{
+        border-radius: 13px;
+        padding: {pill_py}px {pill_px}px;
+        background: transparent;
+        color: {pill_idle_fg};
+        border: 1px solid {border_solid_hex};
+        font-weight: 500;
+    }}
+    QWidget#studioTransfersPage QPushButton[pill="true"]:hover {{
+        background: {hover_hex};
+        color: {text_fg};
+        border-color: {accent_hex};
+    }}
+    QWidget#studioTransfersPage QPushButton[pill="true"]:checked {{
+        background: {pri_bg};
+        color: {pri_fg};
+        border-color: {pri_bg};
+        font-weight: 600;
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="primary"][pill="true"] {{
+        background: {pri_bg};
+        color: {pri_fg};
+        border: 1px solid {pri_bg};
+        border-radius: 13px;
+        padding: {pill_py}px {pill_px}px;
+        font-weight: 600;
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="primary"][pill="true"]:hover {{
+        background: {pri_hover};
+        color: {pri_fg};
+        border-color: {pri_hover};
+    }}
+    QWidget#studioTransfersPage QPushButton[tier="primary"][pill="true"]:pressed {{
+        background: {pri_pressed};
+        color: {pri_fg};
+        border-color: {pri_pressed};
+    }}
+    QWidget#studioTransfersPage QPushButton[bridge="active"] {{
+        color: {btn_fg};
+        background: {card2_hex};
+        border: 1px solid {border_strong_hex};
+        font-weight: 600;
+    }}
+    QWidget#studioTransfersPage QListView {{
+        background: transparent;
+        border: none;
+        outline: none;
+    }}
+    """
+
+
+def build_transfers_page_qss(
+    th: str,
+    *,
+    accent_key: str = "cobalt",
+    density: str = "comfortable",
+) -> str:
+    """Compile standalone fallback stylesheet for TransfersPage when global ogStudio QSS is inactive."""
+    resolved_th = th if th in TOKENS else resolve_studio_theme(th)
+    t = resolved_tokens(resolved_th, accent_key)
+    m = DENSITY_METRICS.get(density, DENSITY_METRICS["comfortable"])
+    return _build_transfers_page_qss_from_tokens(t, m, is_dark=(resolved_th in DARK_THEMES))
+
+
+def _build_live_stage_qss_from_tokens(t: dict[str, str]) -> str:
+    return f"""
+    /* Live Hub Stage, Transport & Overlays (hoisted global rules) */
+    #studioLiveEpgPanel, #studioLiveDetailCard {{
+        background: transparent;
+        border: none;
+        border-top: 1px solid {t['divider']};
+        border-radius: 0px;
+    }}
+    #studioLiveStageCtrlBar {{
+        background: {t['card']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+    }}
+    #studioLiveStageVolSlider::groove:horizontal {{
+        height: 4px;
+        background: {t['track']};
+        border-radius: 2px;
+    }}
+    #studioLiveStageVolSlider::sub-page:horizontal {{
+        height: 4px;
+        background: {t['accent']};
+        border-radius: 2px;
+    }}
+    #studioLiveStageVolSlider::handle:horizontal {{
+        width: 12px;
+        height: 12px;
+        margin: -4px 0px;
+        border-radius: 6px;
+        background: {t['accent']};
+        border: 1px solid {t['border_strong']};
+    }}
+    #studioLiveStageRecallPill, #studioLiveStageRoutePill {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border']};
+        border-radius: 13px;
+        padding: 3px 8px;
+        font-weight: 500;
+    }}
+    #studioLiveStageRecallPill:hover, #studioLiveStageRoutePill:hover {{
+        background: {t['hover']};
+        border-color: {t['border_strong']};
+    }}
+    #studioLiveStageRecallPill:disabled {{
+        color: {t['disabled']};
+    }}
+    #studioLivePolicyPanel {{
+        background: {t['card2']};
+        border: 1px solid {t['divider']};
+        border-radius: 8px;
+    }}
+    #studioLiveFailoverBanner {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 8px;
+    }}
+    #studioLiveFailoverBanner[state="err"] {{
+        background: {t['err_bg']};
+        border: 1px solid {t['err']};
+    }}
+    #studioLiveFailoverBanner QLabel {{
+        color: {t['text']};
+        background: transparent;
+        border: none;
+    }}
+    #studioLiveRecentPill, #studioLiveFavPill {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border']};
+        border-radius: 13px;
+        padding: 4px 10px;
+        font-weight: 500;
+    }}
+    #studioLiveRecentPill:hover, #studioLiveFavPill:hover {{
+        background: {t['hover']};
+        border-color: {t['border_strong']};
+    }}
+    #studioLiveRecentPill:checked, #studioLiveFavPill:checked {{
+        background: {t['accent_bg']};
+        color: {t['accent']};
+        border: 1px solid {t['accent']};
+        font-weight: 600;
+    }}
+    #studioLiveRecentStrip, #studioLiveRecentStripScroll, #studioLiveRecentStripBar {{
+        background: transparent;
+        border: none;
+    }}
+    QPushButton[liveRecentChip="true"] {{
+        background: {t['card2']};
+        color: {t['text']};
+        border: 1px solid {t['border']};
+        border-radius: 12px;
+        padding: 2px 9px;
+        font-weight: 500;
+    }}
+    QPushButton[liveRecentChip="true"]:hover {{
+        background: {t['hover']};
+        border-color: {t['border_strong']};
+    }}
+    QPushButton[liveRecentChip="true"][liveRecentActive="true"] {{
+        background: {t['accent']};
+        color: {t['accent_fg']};
+        border: 1px solid {t['accent']};
+        font-weight: 600;
+    }}
+    #studioLiveModeBar {{
+        background: {t['card2']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+    }}
+    QPushButton[liveModeBtn="true"] {{
+        background: transparent;
+        color: {t['text']};
+        border: none;
+        border-radius: 6px;
+        padding: 3px 6px;
+        font-weight: 500;
+    }}
+    QPushButton[liveModeBtn="true"]:hover {{
+        background: {t['hover']};
+    }}
+    QPushButton[liveModeBtn="true"]:checked {{
+        background: {t['accent']};
+        color: {t['accent_fg']};
+        font-weight: 600;
+    }}
+    QPushButton[liveCatChip="true"] {{
+        background: {t['surface3']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 6px;
+        padding: 3px 8px;
+        font-size: 12px;
+        text-align: left;
+    }}
+    QPushButton[liveCatChip="true"]:hover {{
+        background: {t['hover']};
+        border-color: {t['accent']};
+    }}
+    #studioLiveKeypadOsd {{
+        background: {t['surface3']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 12px;
+        padding: 6px 16px;
+        font-weight: 700;
+    }}
+    #studioLiveStageOsd {{
+        background: {t['surface3']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 12px;
+        padding: 6px 14px;
+        font-weight: 600;
+    }}
+    #studioLiveFsEpgBar {{
+        background: {t['surface3']};
+        color: {t['text']};
+        border: 1px solid {t['border_strong']};
+        border-radius: 8px;
+    }}
+    #studioLiveFsEpgTitle {{
+        color: {t['text']};
+        background: transparent;
+        border: none;
+        font-weight: 600;
+    }}
+    #studioLiveFsDrawer {{
+        background: {t['surface']};
+        border-right: 1px solid {t['border_strong']};
+    }}
+    """
+
+
+def build_live_stage_qss(th: str, *, accent_key: str = "cobalt") -> str:
+    """Compile standalone fallback stylesheet for LiveHubPage stage controls."""
+    return _build_live_stage_qss_from_tokens(resolved_tokens(th, accent_key))
+
+
 def build_studio_qss(th: str, *, accent_key: str = "cobalt", density: str = "comfortable", scale_pct: int = 100) -> str:
     """Cohesive Linear / Raycast inspired Studio 8.0 stylesheet supporting 4 themes, 6 accents, 3 densities & scaling."""
     cache_key = (str(th), str(accent_key), str(density), int(scale_pct or 100))
@@ -1723,7 +2430,11 @@ def build_studio_qss(th: str, *, accent_key: str = "cobalt", density: str = "com
         border-bottom: 2px solid {t['accent']};
         font-weight: 600;
     }}
-    """
+    """ + (
+        _build_music_downloader_qss_from_tokens(t)
+        + _build_transfers_page_qss_from_tokens(t, m, is_dark=is_dark)
+        + _build_live_stage_qss_from_tokens(t)
+    )
     _COMPILED_QSS_CACHE[cache_key] = qss
     return qss
 
@@ -1927,6 +2638,22 @@ class StudioTheme(QObject):
         self._proxy_app_id = id(qapp)
         qapp.setStyle(self._proxy_style)
 
+    def build_stylesheet(
+        self,
+        th: str | None = None,
+        *,
+        accent_key: str | None = None,
+        density: str | None = None,
+        scale_pct: int | None = None,
+    ) -> str:
+        resolved_th = self._resolved if th is None else (th if th in TOKENS else resolve_studio_theme(th))
+        return build_studio_qss(
+            resolved_th,
+            accent_key=self._accent if accent_key is None else accent_key,
+            density=self._density if density is None else density,
+            scale_pct=self._scale if scale_pct is None else scale_pct,
+        )
+
     def bootstrap(self, app: QApplication, preference: str = "system") -> str:
         self._ensure_proxy_style(app)
         app.setFont(studio_font(self._scale))
@@ -1989,7 +2716,7 @@ class StudioTheme(QObject):
             if qapp.palette() != next_pal:
                 qapp.setPalette(next_pal)
             QToolTip.setPalette(next_pal)
-            next_qss = build_studio_qss(
+            next_qss = self.build_stylesheet(
                 resolved,
                 accent_key=self._accent,
                 density=self._density,
@@ -2008,3 +2735,19 @@ class StudioTheme(QObject):
 
 
 studio_theme = StudioTheme()
+
+
+def build_stylesheet(
+    th: str | None = None,
+    *,
+    accent_key: str | None = None,
+    density: str | None = None,
+    scale_pct: int | None = None,
+) -> str:
+    """Return the globally cached Studio stylesheet (delegating to ``studio_theme.build_stylesheet``)."""
+    return studio_theme.build_stylesheet(
+        th,
+        accent_key=accent_key,
+        density=density,
+        scale_pct=scale_pct,
+    )

@@ -42,11 +42,12 @@ from ...core.platform_groups import (
 from ...core.qr_decode import IMAGE_EXTENSIONS, decode_qr_image, extract_qr_payloads_from_files, is_image_file
 from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, PAUSED, QUEUED, RUNNING
 from ...core import settings as _settings
+from ...core.netdisk_pwd import pwd_from_query, text_pwd
 from ...core.settings import QUALITY_HEIGHTS, quality_label
 from ...core.task_display import label as status_label
-from ...engines.netdisk import text_pwd
 from ..task_model import fmt_bytes
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
+from .qt_utils import is_qt_valid
 from .theme import mono_font, studio_theme
 from .transfers_model import _STATUS_ROLE_MAP, _human_task_title
 from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
@@ -117,7 +118,6 @@ def extract_smart_paste_links(raw_text: str) -> list[tuple[str, str]]:
         return []
 
     from ...core.share_extract import deobfuscate_share_text, extract_share_records
-    from ...engines.netdisk import pwd_from_query
 
     norm = deobfuscate_share_text(cleaned)
     records = extract_share_records(cleaned)
@@ -179,8 +179,6 @@ def extract_smart_paste_links(raw_text: str) -> list[tuple[str, str]]:
 
 def format_smart_paste_links(pairs: list[tuple[str, str]]) -> str:
     """Format extracted (url, passcode) pairs into clean paste lines."""
-    from ...engines.netdisk import pwd_from_query
-
     lines: list[str] = []
     for url, pwd in pairs:
         u = str(url or "").strip()
@@ -229,7 +227,6 @@ class ParsedBatchUrl(NamedTuple):
         """Return URL with ``?pwd=<code>`` applied when an extraction code is paired."""
         if self.access_code and self.url.lower().startswith(("http://", "https://")):
             from ...core.input_analysis import apply_netdisk_code
-            from ...engines.netdisk import pwd_from_query
 
             if not pwd_from_query(self.url):
                 return apply_netdisk_code(self.url, self.access_code)
@@ -237,8 +234,6 @@ class ParsedBatchUrl(NamedTuple):
 
     def to_paste_line(self) -> str:
         """Format this entry as a clean single paste line."""
-        from ...engines.netdisk import pwd_from_query
-
         if self.access_code and not pwd_from_query(self.url):
             return f"{self.url} 提取码: {self.access_code}"
         return self.url
@@ -371,7 +366,6 @@ def summarize_mixed_batch_urls(text: str) -> BatchUrlPreview:
         return BatchUrlPreview((), 0, 0, 0, 0, 0, 0)
 
     from ...core.share_extract import deobfuscate_share_text, extract_share_records
-    from ...engines.netdisk import pwd_from_query
 
     norm = deobfuscate_share_text(cleaned)
     raw_records = extract_share_records(cleaned)
@@ -2083,9 +2077,11 @@ class CapturePage(QWidget):
     def _on_intent_probe_done(self, gen: int, target: str, res: object, err: object, probe_wk) -> None:
         from ..qthreads import release
 
+        release(probe_wk)
+        if not is_qt_valid(self):
+            return
         if self._probe_worker is probe_wk:
             self._probe_worker = None
-        release(probe_wk)
         self._sync_probe_loading_ui()
         if self._shut or gen != self._probe_gen or target != self.link_edit.toPlainText().strip():
             return
@@ -2397,36 +2393,62 @@ class CapturePage(QWidget):
             return
         self.link_edit.setPlainText((cur + "\n" + txt).strip() if cur else txt)
 
+    def _on_submit_dups_done(self, wk_or_res: object, res_or_err: object, err_or_wk: object = None) -> None:
+        from PySide6.QtCore import QThread
+        from ..qthreads import release
+
+        if isinstance(err_or_wk, QThread) and not isinstance(wk_or_res, QThread):
+            res, err, w = wk_or_res, res_or_err, err_or_wk
+        else:
+            w, res, err = wk_or_res, res_or_err, err_or_wk
+        release(w)  # type: ignore[arg-type]
+        if not is_qt_valid(self):
+            return
+        self._submit_dup_workers.discard(w)
+        if self._shut or err or not res:
+            return
+        if is_qt_valid(getattr(self, "_host", None)):
+            first = res[0] if isinstance(res, (list, tuple)) and res else None
+            if first is not None:
+                self._host.toast_requested.emit(f"下载目录已有同名文件「{first.name}」，任务仍已加入")
+
     def _on_qr_image_decoded(self, wk, res: object, err: object) -> None:
         from ..qthreads import release
 
-        self._qr_workers.discard(wk)
         release(wk)
-        if self._shut:
+        if not is_qt_valid(self):
+            return
+        self._qr_workers.discard(wk)
+        if self._shut or not is_qt_valid(getattr(self, "link_edit", None)):
             return
         payloads = tuple(res or ()) if not err else ()
         if not payloads:
-            self._host.toast_requested.emit("图片中没有可识别的二维码")
+            if is_qt_valid(getattr(self, "_host", None)):
+                self._host.toast_requested.emit("图片中没有可识别的二维码")
             return
         block = "\n".join(payloads)
         cur = self.link_edit.toPlainText().strip()
         self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
-        self._host.toast_requested.emit(f"离线识别到 {len(payloads)} 条二维码链接")
+        if is_qt_valid(getattr(self, "_host", None)):
+            self._host.toast_requested.emit(f"离线识别到 {len(payloads)} 条二维码链接")
 
     def _on_qr_files_decoded(self, wk, image_count: int, res: object, err: object) -> None:
         from ..qthreads import release
 
-        self._qr_workers.discard(wk)
         release(wk)
-        if self._shut:
+        if not is_qt_valid(self):
+            return
+        self._qr_workers.discard(wk)
+        if self._shut or not is_qt_valid(getattr(self, "link_edit", None)):
             return
         payloads = tuple(res or ()) if not err else ()
         if payloads:
             block = "\n".join(payloads)
             cur = self.link_edit.toPlainText().strip()
             self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
-            self._host.toast_requested.emit(f"已从 {image_count} 张图片中离线识别 {len(payloads)} 条链接")
-        else:
+            if is_qt_valid(getattr(self, "_host", None)):
+                self._host.toast_requested.emit(f"已从 {image_count} 张图片中离线识别 {len(payloads)} 条链接")
+        elif is_qt_valid(getattr(self, "_host", None)):
             self._host.toast_requested.emit("图片中未识别出有效二维码")
 
     def handle_dropped_image(self, image) -> int:
@@ -2607,8 +2629,6 @@ class CapturePage(QWidget):
                 self.pwd_edit.show()
                 if len(netdisk_cands) == 1:
                     self.pwd_edit.setPlaceholderText("网盘提取码")
-                    from ...engines.netdisk import pwd_from_query
-
                     c_nd = netdisk_cands[0]
                     c_excerpt = getattr(getattr(c_nd, "source", None), "excerpt", "") or ""
                     pwd = (
@@ -2705,9 +2725,11 @@ class CapturePage(QWidget):
     def _on_preadmit_dup_scan_done(self, gen: int, wk, res: object, err: object) -> None:
         from ..qthreads import release
 
+        release(wk)
+        if not is_qt_valid(self):
+            return
         if self._dup_scan_worker is wk:
             self._dup_scan_worker = None
-        release(wk)
         if self._shut or gen != self._dup_scan_gen:
             return
         if err:
@@ -2922,9 +2944,11 @@ class CapturePage(QWidget):
     def _on_batch_probe_done(self, gen: int, batch_wk, res: object, err: object) -> None:
         from ..qthreads import release
 
+        release(batch_wk)
+        if not is_qt_valid(self):
+            return
         if self._batch_probe_worker is batch_wk:
             self._batch_probe_worker = None
-        release(batch_wk)
         self._sync_probe_loading_ui()
         if self._shut or gen != self._batch_probe_gen:
             return
@@ -3174,7 +3198,7 @@ class CapturePage(QWidget):
             ]
             out_dir = str(getattr(self._host.s, "out_dir", "") or "").strip()
             if fnames and out_dir and not self._shut:
-                from ..qthreads import FnWorker, release
+                from ..qthreads import FnWorker
 
                 def _scan_submit_dups(stop, _dir=out_dir, _names=list(fnames)):
                     if stop():
@@ -3183,20 +3207,13 @@ class CapturePage(QWidget):
 
                     return find_local_duplicates(_dir, _names)
 
-                def _on_submit_dups_done(res, err, w):
-                    self._submit_dup_workers.discard(w)
-                    release(w)
-                    if self._shut or err or not res:
-                        return
-                    self._host.toast_requested.emit(f"下载目录已有同名文件「{res[0].name}」，任务仍已加入")
-
                 swk = FnWorker(_scan_submit_dups, abandon=True)
                 self._submit_dup_workers.add(swk)
                 QObject.connect(
                     swk,
                     SIGNAL("done(PyObject,PyObject)"),
                     self,
-                    lambda res, err, w=swk: _on_submit_dups_done(res, err, w),
+                    lambda res, err, w=swk: self._on_submit_dups_done(w, res, err),
                     Qt.QueuedConnection,
                 )
                 swk.start()
