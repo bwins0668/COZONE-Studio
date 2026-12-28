@@ -61,7 +61,7 @@ from ...core.cinema_sources import (
     validate_cinema_endpoint,
 )
 from ...core.settings import app_dir
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .cinema_poster_wall import _ensure_wcag_contrast
 from .qt_utils import is_qt_valid as _qt_valid
 from .theme import TOKENS, resolved_tokens, studio_theme
@@ -962,14 +962,17 @@ class CinemaSourcesPanel(QWidget):
         proxy = self._proxy_addr()
         self.sync_sub_btn.setEnabled(False)
         self.toast_requested.emit("正在拉取远程片源订阅…")
-        w = FnWorker(lambda _stop: fetch_remote_vod_subscription(url, proxy=proxy, timeout=10.0))
+        w = FnWorker(
+            lambda _stop: fetch_remote_vod_subscription(url, proxy=proxy, timeout=10.0),
+            abandon=True,
+        )
         self._probe_workers.append(w)
 
         def _done(res, err, wk=w):
             if wk in self._probe_workers:
                 self._probe_workers.remove(wk)
             release(wk)
-            if getattr(self, "_shut", False):
+            if getattr(self, "_shut", False) or not _qt_valid(self):
                 return
             self.sync_sub_btn.setEnabled(True)
             if err or res is None:
@@ -1201,7 +1204,7 @@ class CinemaSourcesPanel(QWidget):
                 self._probe_workers.remove(wk)
             release(wk)
             self._inflight_probe_ids.discard(target_sid)
-            if getattr(self, "_shut", False):
+            if getattr(self, "_shut", False) or not _qt_valid(self):
                 return
             is_stale_batch = (
                 bgen != 0
@@ -1300,10 +1303,15 @@ class CinemaSourcesPanel(QWidget):
         self._batch_pending_ids.clear()
         self._inflight_probe_ids.clear()
         for w in list(self._probe_workers):
-            try:
-                w.cancel()
-            except Exception:
-                pass
+            if _qt_valid(w):
+                try:
+                    w.cancel()
+                except (RuntimeError, AttributeError):
+                    pass
+                try:
+                    disconnect_all(w.done)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
             release(w)
         self._probe_workers.clear()
         self.probe_btn.setText("全部测速")
@@ -1329,10 +1337,15 @@ class CinemaSourcesPanel(QWidget):
         if callable(unbind):
             unbind()
         for w in list(self._probe_workers):
-            try:
-                w.cancel()
-            except Exception:
-                pass
+            if _qt_valid(w):
+                try:
+                    w.cancel()
+                except (RuntimeError, AttributeError):
+                    pass
+                try:
+                    disconnect_all(w.done)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
             release(w)
         self._probe_workers.clear()
         self._clear_table_cell_widgets()

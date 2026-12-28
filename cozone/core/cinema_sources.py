@@ -13,6 +13,7 @@ from typing import Iterable
 from urllib.parse import urlsplit
 
 from . import cinema_models as _cinema_models
+from . import durable
 from .cinema_models import CinemaCategory, CinemaItem, CinemaSource
 from .settings import app_dir
 
@@ -224,7 +225,7 @@ def _atomic_write_validated_json(
             v_sources = verified.get("sources")
             if not isinstance(v_sources, list) or len(v_sources) != expected_source_count:
                 raise OSError("临时文件片源数量校验失败")
-        os.replace(tmp_path, target)
+        durable._replace(tmp_path, target, retries=durable.GUI_RETRIES, max_wait=durable.GUI_MAX_WAIT)
         return target
     except BaseException:
         if fd_owned:
@@ -1007,8 +1008,17 @@ def validate_cinema_endpoint(endpoint: str, *, allow_private: bool = False) -> t
             return False, "默认禁止指向本机或内网域名"
         try:
             ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                return False, "默认禁止指向内网或回环 IP"
+            mapped = getattr(ip, "ipv4_mapped", None)
+            for cand_ip in ((ip, mapped) if mapped is not None else (ip,)):
+                if (
+                    cand_ip.is_private
+                    or cand_ip.is_loopback
+                    or cand_ip.is_link_local
+                    or cand_ip.is_reserved
+                    or cand_ip.is_multicast
+                    or cand_ip.is_unspecified
+                ):
+                    return False, "默认禁止指向内网或回环 IP"
         except ValueError:
             pass
     return True, ""
